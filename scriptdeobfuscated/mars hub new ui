@@ -1,0 +1,294 @@
+-- Universal test script for the Mars Hub library: ESP, movement, camera.
+local LIBRARY_URL = "https://raw.githubusercontent.com/fancytw46-pixel/click-for-owner/refs/heads/main/scriptdeobfuscated/MarsHubLib%20(3)%20(1).lua"
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+local Library = loadstring(game:HttpGet(LIBRARY_URL), "MarsHubLib")()
+local Flags = Library.Flags
+
+local connections, esp, saved, collided = {}, {}, {}, {}
+local espGui, chams
+local RENDER_STEP = "MarsUniversalESP"
+
+local function connect(signal, fn)
+    table.insert(connections, signal:Connect(fn))
+end
+
+---------------------------------------------------------------- overrides (remember, apply, restore)
+local function override(key, object, prop, value)
+    local s = saved[key]
+    if not s or s.object ~= object then
+        s = { object = object, prop = prop, original = object[prop] }
+        saved[key] = s
+    end
+    if object[prop] ~= value then object[prop] = value end
+end
+
+local function restore(key)
+    local s = saved[key]
+    if not s then return end
+    saved[key] = nil
+    pcall(function() s.object[s.prop] = s.original end)
+end
+
+local function restoreCollision()
+    for part in pairs(collided) do
+        if part.Parent then part.CanCollide = true end
+    end
+    table.clear(collided)
+end
+
+---------------------------------------------------------------- cleanup, hooked into the library's Unload
+local function cleanup()
+    RunService:UnbindFromRenderStep(RENDER_STEP)
+    for _, c in ipairs(connections) do c:Disconnect() end
+    table.clear(connections)
+    -- order matters: JumpPower goes back before UseJumpPower
+    for _, key in ipairs({ "speed", "jump", "useJump", "fov" }) do restore(key) end
+    restoreCollision()
+    table.clear(esp)
+    if espGui then espGui:Destroy() end
+    if chams then chams:Destroy() end
+end
+
+local baseUnload = Library.Unload
+function Library:Unload()
+    cleanup()
+    baseUnload(self)
+end
+
+---------------------------------------------------------------- ESP objects
+local container = gethui and gethui() or game:GetService("CoreGui")
+
+espGui = Instance.new("ScreenGui")
+espGui.Name = "MarsESP"
+espGui.IgnoreGuiInset = true -- matches WorldToViewportPoint coordinates
+espGui.ResetOnSpawn = false
+espGui.DisplayOrder = 998
+espGui.Parent = container
+
+chams = Instance.new("Folder")
+chams.Name = "MarsChams"
+chams.Parent = container
+
+local function frame(parent)
+    local f = Instance.new("Frame")
+    f.BorderSizePixel = 0
+    f.Visible = false
+    f.Parent = parent
+    return f
+end
+
+local function text()
+    local t = Instance.new("TextLabel")
+    t.BackgroundTransparency = 1
+    t.AnchorPoint = Vector2.new(0.5, 0)
+    t.Size = UDim2.fromOffset(200, 14)
+    t.Font = Enum.Font.GothamMedium
+    t.TextSize = 12
+    t.TextStrokeTransparency = 0.4
+    t.Visible = false
+    t.Parent = espGui
+    return t
+end
+
+local function create(player)
+    if player == LocalPlayer or esp[player] then return end
+    local e = { box = frame(espGui), hpBack = frame(espGui), tracer = frame(espGui), name = text(), info = text() }
+    e.box.BackgroundTransparency = 1
+    e.stroke = Instance.new("UIStroke")
+    e.stroke.Thickness = 1.5
+    e.stroke.Parent = e.box
+    e.hpBack.BackgroundColor3 = Color3.new(0, 0, 0)
+    e.hpFill = frame(e.hpBack)
+    e.hpFill.AnchorPoint = Vector2.new(0, 1)
+    e.hpFill.Position = UDim2.fromScale(0, 1)
+    e.hpFill.Visible = true
+    e.tracer.AnchorPoint = Vector2.new(0.5, 0.5)
+    e.highlight = Instance.new("Highlight")
+    e.highlight.Enabled = false
+    e.highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    e.highlight.Parent = chams
+    esp[player] = e
+end
+
+local function remove(player)
+    local e = esp[player]
+    if not e then return end
+    esp[player] = nil
+    for _, key in ipairs({ "box", "hpBack", "tracer", "name", "info", "highlight" }) do e[key]:Destroy() end
+end
+
+local function hide(e)
+    e.box.Visible, e.hpBack.Visible, e.tracer.Visible = false, false, false
+    e.name.Visible, e.info.Visible = false, false
+    e.highlight.Enabled = false
+end
+
+local function has(flag, value)
+    return table.find(Flags[flag] or {}, value) ~= nil
+end
+
+local function updateOne(player, e, camera)
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not (Flags.esp_on and humanoid and root and humanoid.Health > 0) then return hide(e) end
+    if Flags.esp_team and player.Team ~= nil and player.Team == LocalPlayer.Team then return hide(e) end
+
+    local position = root.Position
+    local distance = (camera.CFrame.Position - position).Magnitude
+    if distance > (Flags.esp_range or 2000) then return hide(e) end
+
+    local color = Flags.esp_color or Color3.new(1, 1, 1)
+    e.highlight.Adornee = character
+    e.highlight.FillColor, e.highlight.OutlineColor = color, color
+    e.highlight.FillTransparency = 0.65
+    e.highlight.Enabled = Flags.esp_chams == true
+
+    local top = camera:WorldToViewportPoint(position + Vector3.new(0, 3, 0))
+    local bottom = camera:WorldToViewportPoint(position - Vector3.new(0, 3, 0))
+    local center, onScreen = camera:WorldToViewportPoint(position)
+    -- z <= 0 is behind the camera, where the projected x/y are mirrored
+    if not onScreen or top.Z <= 0 or bottom.Z <= 0 then
+        e.box.Visible, e.hpBack.Visible, e.tracer.Visible = false, false, false
+        e.name.Visible, e.info.Visible = false, false
+        return
+    end
+
+    local h = math.max(2, math.abs(bottom.Y - top.Y))
+    local w = h * 0.55
+    local x, y = center.X - w / 2, math.min(top.Y, bottom.Y)
+
+    e.box.Position, e.box.Size = UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+    e.stroke.Color = color
+    e.box.Visible = Flags.esp_box == true
+
+    local ratio = humanoid.MaxHealth > 0 and humanoid.MaxHealth < math.huge
+        and math.clamp(humanoid.Health / humanoid.MaxHealth, 0, 1) or 1
+    e.hpBack.Position, e.hpBack.Size = UDim2.fromOffset(x - 6, y), UDim2.fromOffset(3, h)
+    e.hpFill.Size = UDim2.fromScale(1, ratio)
+    e.hpFill.BackgroundColor3 = Color3.fromHSV(ratio / 3, 1, 1)
+    e.hpBack.Visible = Flags.esp_bar == true
+
+    e.name.Text = player.DisplayName
+    e.name.TextColor3 = color
+    e.name.Position = UDim2.fromOffset(center.X, y - 16)
+    e.name.Visible = has("esp_info", "Name")
+
+    local parts = {}
+    if has("esp_info", "Health") then table.insert(parts, math.ceil(math.min(humanoid.Health, 1e9)) .. " HP") end
+    if has("esp_info", "Distance") then table.insert(parts, math.floor(distance) .. " studs") end
+    e.info.Text = table.concat(parts, "  ")
+    e.info.TextColor3 = color
+    e.info.Position = UDim2.fromOffset(center.X, y + h + 2)
+    e.info.Visible = #parts > 0
+
+    local view = camera.ViewportSize
+    local from = Vector2.new(view.X / 2, Flags.esp_origin == "Center" and view.Y / 2 or view.Y)
+    local delta = Vector2.new(center.X, y + h) - from
+    local mid = from + delta / 2
+    e.tracer.Position = UDim2.fromOffset(mid.X, mid.Y)
+    e.tracer.Size = UDim2.fromOffset(delta.Magnitude, 1)
+    e.tracer.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+    e.tracer.BackgroundColor3 = color
+    e.tracer.Visible = Flags.esp_tracer == true
+end
+
+---------------------------------------------------------------- menu
+local Window = Library:Window("Universal")
+local hud = Library:TargetHud()
+hud:TrackLocalPlayer()
+
+local Visuals = Window:Tab({ Category = "Main", Name = "Visuals", Description = "Player ESP" })
+local EspPage = Visuals:SubTab("ESP")
+local Draw = EspPage:Section("Players", 1)
+local Look = EspPage:Section("Options", 2)
+
+Draw:Toggle({ Name = "Enable ESP", Flag = "esp_on" })
+Draw:Toggle({ Name = "Box", Flag = "esp_box", Default = true })
+    :Colorpicker({ Name = "ESP Color", Flag = "esp_color", Default = Color3.fromRGB(10, 116, 255) })
+Draw:Toggle({ Name = "Health Bar", Flag = "esp_bar", Default = true })
+Draw:Toggle({ Name = "Tracers", Flag = "esp_tracer" })
+Draw:Toggle({ Name = "Chams", Flag = "esp_chams" })
+
+Look:Dropdown({ Name = "Info", Flag = "esp_info", Multi = true,
+    Values = { "Name", "Health", "Distance" }, Default = { "Name", "Health", "Distance" } })
+Look:Dropdown({ Name = "Tracer Origin", Flag = "esp_origin", Values = { "Bottom", "Center" }, Default = "Bottom" })
+Look:Slider({ Name = "Max Distance", Flag = "esp_range", Min = 100, Max = 5000, Step = 100, Default = 2000 })
+Look:Toggle({ Name = "Hide Teammates", Flag = "esp_team" })
+
+local Player = Window:Tab({ Name = "Player", Icon = "user", Description = "Movement and camera" })
+local Move = Player:SubTab("Movement")
+local Speed = Move:Section("Speed and Jump", 1)
+local Misc = Move:Section("Other", 2)
+
+Speed:Toggle({ Name = "WalkSpeed", Flag = "speed_on" }):Keypicker({ Flag = "speed_key", Default = Enum.KeyCode.V })
+Speed:Slider({ Name = "Speed", Flag = "speed", Min = 16, Max = 200, Default = 50 })
+Speed:Toggle({ Name = "Jump Power", Flag = "jump_on" })
+Speed:Slider({ Name = "Power", Flag = "jump", Min = 50, Max = 300, Default = 100 })
+
+Misc:Toggle({ Name = "Infinite Jump", Flag = "inf_jump" })
+Misc:Toggle({ Name = "Noclip", Flag = "noclip" }):Keypicker({ Flag = "noclip_key", Default = Enum.KeyCode.N })
+Misc:Toggle({ Name = "Custom FOV", Flag = "fov_on" })
+Misc:Slider({ Name = "Field of View", Flag = "fov", Min = 40, Max = 120, Default = 90 })
+Misc:Toggle({ Name = "Health HUD", Flag = "hud_on", Default = true,
+    Callback = function(on) hud:Visible(on) end })
+
+Library:Finish(Window)
+
+---------------------------------------------------------------- loops
+for _, player in ipairs(Players:GetPlayers()) do create(player) end
+connect(Players.PlayerAdded, create)
+connect(Players.PlayerRemoving, remove)
+
+RunService:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Camera.Value + 1, function()
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+    if Flags.fov_on then override("fov", camera, "FieldOfView", Flags.fov) else restore("fov") end
+    for player, e in pairs(esp) do updateOne(player, e, camera) end
+end)
+
+local function localHumanoid()
+    local character = LocalPlayer.Character
+    return character, character and character:FindFirstChildOfClass("Humanoid")
+end
+
+-- reapplied every frame because many games keep writing these values back
+connect(RunService.Heartbeat, function()
+    local _, humanoid = localHumanoid()
+    if not humanoid then return end
+    if Flags.speed_on then override("speed", humanoid, "WalkSpeed", Flags.speed) else restore("speed") end
+    if Flags.jump_on then
+        override("useJump", humanoid, "UseJumpPower", true)
+        override("jump", humanoid, "JumpPower", Flags.jump)
+    else
+        restore("jump")
+        restore("useJump")
+    end
+end)
+
+connect(RunService.Stepped, function()
+    if not Flags.noclip then
+        if next(collided) then restoreCollision() end
+        return
+    end
+    local character = LocalPlayer.Character
+    if not character then return end
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") and part.CanCollide then
+            collided[part] = true
+            part.CanCollide = false
+        end
+    end
+end)
+
+connect(UIS.JumpRequest, function()
+    local _, humanoid = localHumanoid()
+    if Flags.inf_jump and humanoid then humanoid:ChangeState(Enum.HumanoidStateType.Jumping) end
+end)
+
+Library:Notify("Universal", "Loaded. Press K or tap the MH button.")
